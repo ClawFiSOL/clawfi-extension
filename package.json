@@ -1,37 +1,29 @@
 {
   "name": "@clawfi/extension",
-  "version": "0.3.1",
-  "description": "ClawFi Browser Extension - Crypto intelligence overlay for DeFi sites",
+  "version": "0.1.0",
   "private": true,
+  "description": "ClawFi Chrome Extension - Token detection and overlay",
+  "type": "module",
   "scripts": {
     "dev": "vite build --watch",
     "build": "vite build",
     "lint": "eslint src --ext .ts,.tsx",
     "typecheck": "tsc --noEmit"
   },
-  "keywords": [
-    "chrome-extension",
-    "crypto",
-    "defi",
-    "dexscreener",
-    "ethereum",
-    "solana",
-    "token-analysis"
-  ],
-  "author": "ClawFi",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/ClawFiAI/clawfi-extension.git"
+  "dependencies": {
+    "@clawfi/sdk": "workspace:*"
   },
   "devDependencies": {
-    "@types/chrome": "^0.0.254",
-    "@types/node": "^20.10.0",
-    "@types/react": "^18.2.42",
-    "@types/react-dom": "^18.2.17",
+    "@types/chrome": "^0.0.260",
+    "@types/node": "^20.11.0",
+    "@types/react": "^18.2.48",
+    "@types/react-dom": "^18.2.18",
+    "@vitejs/plugin-react": "^4.2.1",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "typescript": "^5.3.2",
-    "vite": "^5.0.6"
+    "typescript": "^5.3.3",
+    "vite": "^5.0.11"
   }
 }
+
+
