@@ -8,11 +8,25 @@
  *           GeckoTerminal, DexTools, Defined.fi, Birdeye
  */
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import { generateTokenCommentary, getShortComment, type AICommentary, type TokenContext } from '../services/ai';
+import { generateTokenCommentary, getShortComment, askClawF, QUICK_QUESTIONS, type AICommentary, type TokenContext, type AIChatResponse } from '../services/ai';
 
 console.log('[ClawFi] Liquid Glass content script loaded:', window.location.href);
+
+// Patch history for SPA navigation detection
+const originalPushState = history.pushState;
+const originalReplaceState = history.replaceState;
+
+history.pushState = function(...args) {
+  originalPushState.apply(this, args);
+  window.dispatchEvent(new Event('clawfi-navigation'));
+};
+
+history.replaceState = function(...args) {
+  originalReplaceState.apply(this, args);
+  window.dispatchEvent(new Event('clawfi-navigation'));
+};
 
 // ============================================
 // CONSTANTS & TYPES
@@ -263,11 +277,15 @@ function ClawFiOverlay() {
   const [expanded, setExpanded] = useState(false);
   const [enabled, setEnabled] = useState(true);
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [activeTab, setActiveTab] = useState<'market' | 'safety' | 'signals' | 'ai'>('market');
+  const [activeTab, setActiveTab] = useState<'market' | 'safety' | 'signals' | 'ask'>('market');
   const [aiCommentary, setAiCommentary] = useState<AICommentary | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
+  const [chatResponse, setChatResponse] = useState<AIChatResponse | null>(null);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [customQuestion, setCustomQuestion] = useState('');
   
   const iconUrl = getIconUrl(48);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (s: Settings) => {
@@ -338,14 +356,24 @@ function ClawFiOverlay() {
 
   // Re-check on URL changes (SPA navigation)
   useEffect(() => {
+    let lastUrl = window.location.href;
+    
     const checkForTokenChanges = () => {
+      // Debounce by checking if URL actually changed
+      if (window.location.href === lastUrl && token) return;
+      lastUrl = window.location.href;
+      
       const newToken = detectTokenAddress();
       const newChain = detectChain(window.location.href);
       
+      console.log('[ClawFi] Checking for token, found:', newToken, 'chain:', newChain);
+      
       if (newToken && newToken !== token) {
+        console.log('[ClawFi] New token detected:', newToken);
         setToken(newToken);
         setChain(newChain);
         setLoading(true);
+        setChatResponse(null); // Reset chat when token changes
         
         // Fetch new data
         chrome.runtime.sendMessage(
@@ -386,16 +414,20 @@ function ClawFiOverlay() {
       }
     };
 
-    // Listen for URL changes
-    const observer = new MutationObserver(checkForTokenChanges);
-    observer.observe(document.body, { childList: true, subtree: true });
+    // Check immediately
+    setTimeout(checkForTokenChanges, 500);
     
-    // Also check on popstate for SPA routing
+    // Listen for SPA navigation
+    window.addEventListener('clawfi-navigation', checkForTokenChanges);
     window.addEventListener('popstate', checkForTokenChanges);
     
+    // Periodic check for SPAs that don't trigger events
+    const interval = setInterval(checkForTokenChanges, 2000);
+    
     return () => {
-      observer.disconnect();
+      window.removeEventListener('clawfi-navigation', checkForTokenChanges);
       window.removeEventListener('popstate', checkForTokenChanges);
+      clearInterval(interval);
     };
   }, [token, settings]);
 
@@ -750,7 +782,7 @@ function ClawFiOverlay() {
             {[
               { id: 'market', label: 'Market', icon: '📊' },
               { id: 'safety', label: 'Safety', icon: '🛡️' },
-              { id: 'ai', label: 'AI', icon: '🤖' },
+              { id: 'ask', label: 'Ask ClawF', icon: '🤖' },
               { id: 'signals', label: 'Signals', icon: '🔔', count: signals.length },
             ].map((tab) => (
               <button
@@ -1025,11 +1057,166 @@ function ClawFiOverlay() {
               </div>
             )}
 
-            {/* AI Tab */}
-            {activeTab === 'ai' && (
+            {/* Ask ClawF Tab */}
+            {activeTab === 'ask' && (
               <div style={{ padding: '16px 20px' }}>
-                {aiLoading ? (
-                  <div style={{ padding: '40px', textAlign: 'center', color: 'rgba(255,255,255,0.5)' }}>
+                {/* Quick Questions */}
+                <div style={{ marginBottom: '16px' }}>
+                  <div style={{
+                    fontSize: '11px',
+                    color: 'rgba(255,255,255,0.4)',
+                    marginBottom: '10px',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.04em',
+                  }}>
+                    Quick Questions
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                    {QUICK_QUESTIONS.map((q) => (
+                      <button
+                        key={q.id}
+                        onClick={async () => {
+                          if (!token || chatLoading) return;
+                          setChatLoading(true);
+                          setChatResponse(null);
+                          const context: TokenContext = {
+                            address: token,
+                            chain: chain || 'unknown',
+                            priceUsd: marketData?.priceUsd,
+                            priceChange24h: marketData?.priceChange24h,
+                            priceChange1h: marketData?.priceChangeH1,
+                            volume24h: marketData?.volume24h,
+                            liquidity: marketData?.liquidity,
+                            marketCap: marketData?.marketCap,
+                            txns24h: marketData?.txns24h,
+                            riskScore: safetyData?.riskScore,
+                            honeypot: safetyData?.honeypot,
+                            liquidityLocked: safetyData?.liquidityLocked,
+                            contractVerified: safetyData?.contractVerified,
+                            issues: safetyData?.issues,
+                          };
+                          const response = await askClawF(q.id, context);
+                          setChatResponse(response);
+                          setChatLoading(false);
+                        }}
+                        style={{
+                          padding: '8px 14px',
+                          background: 'rgba(255, 255, 255, 0.08)',
+                          border: '1px solid rgba(255, 255, 255, 0.12)',
+                          borderRadius: '100px',
+                          color: 'rgba(255,255,255,0.9)',
+                          fontSize: '12px',
+                          cursor: chatLoading ? 'wait' : 'pointer',
+                          transition: 'all 0.2s',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          opacity: chatLoading ? 0.5 : 1,
+                        }}
+                      >
+                        <span>{q.icon}</span>
+                        <span>{q.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Custom Question Input */}
+                <div style={{ marginBottom: '16px' }}>
+                  <div style={{
+                    display: 'flex',
+                    gap: '8px',
+                    background: 'rgba(255, 255, 255, 0.05)',
+                    borderRadius: '12px',
+                    padding: '4px',
+                    border: '1px solid rgba(255, 255, 255, 0.1)',
+                  }}>
+                    <input
+                      ref={inputRef}
+                      type="text"
+                      value={customQuestion}
+                      onChange={(e) => setCustomQuestion(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter' && customQuestion.trim() && token && !chatLoading) {
+                          setChatLoading(true);
+                          setChatResponse(null);
+                          const context: TokenContext = {
+                            address: token,
+                            chain: chain || 'unknown',
+                            priceUsd: marketData?.priceUsd,
+                            priceChange24h: marketData?.priceChange24h,
+                            priceChange1h: marketData?.priceChangeH1,
+                            volume24h: marketData?.volume24h,
+                            liquidity: marketData?.liquidity,
+                            marketCap: marketData?.marketCap,
+                            txns24h: marketData?.txns24h,
+                            riskScore: safetyData?.riskScore,
+                            honeypot: safetyData?.honeypot,
+                            liquidityLocked: safetyData?.liquidityLocked,
+                            contractVerified: safetyData?.contractVerified,
+                          };
+                          const response = await askClawF(customQuestion, context);
+                          setChatResponse(response);
+                          setChatLoading(false);
+                          setCustomQuestion('');
+                        }
+                      }}
+                      placeholder="Ask ClawF anything about this token..."
+                      style={{
+                        flex: 1,
+                        background: 'transparent',
+                        border: 'none',
+                        outline: 'none',
+                        color: 'white',
+                        fontSize: '13px',
+                        padding: '10px 12px',
+                      }}
+                    />
+                    <button
+                      onClick={async () => {
+                        if (!customQuestion.trim() || !token || chatLoading) return;
+                        setChatLoading(true);
+                        setChatResponse(null);
+                        const context: TokenContext = {
+                          address: token,
+                          chain: chain || 'unknown',
+                          priceUsd: marketData?.priceUsd,
+                          priceChange24h: marketData?.priceChange24h,
+                          priceChange1h: marketData?.priceChangeH1,
+                          volume24h: marketData?.volume24h,
+                          liquidity: marketData?.liquidity,
+                          marketCap: marketData?.marketCap,
+                          txns24h: marketData?.txns24h,
+                          riskScore: safetyData?.riskScore,
+                          honeypot: safetyData?.honeypot,
+                          liquidityLocked: safetyData?.liquidityLocked,
+                          contractVerified: safetyData?.contractVerified,
+                        };
+                        const response = await askClawF(customQuestion, context);
+                        setChatResponse(response);
+                        setChatLoading(false);
+                        setCustomQuestion('');
+                      }}
+                      style={{
+                        padding: '10px 16px',
+                        background: 'linear-gradient(135deg, #0A84FF, #5856D6)',
+                        border: 'none',
+                        borderRadius: '10px',
+                        color: 'white',
+                        fontSize: '13px',
+                        fontWeight: '600',
+                        cursor: chatLoading ? 'wait' : 'pointer',
+                        opacity: chatLoading || !customQuestion.trim() ? 0.5 : 1,
+                      }}
+                    >
+                      Ask
+                    </button>
+                  </div>
+                </div>
+
+                {/* Loading State */}
+                {chatLoading && (
+                  <div style={{ padding: '30px', textAlign: 'center', color: 'rgba(255,255,255,0.5)' }}>
                     <div
                       style={{
                         width: '32px',
@@ -1041,83 +1228,71 @@ function ClawFiOverlay() {
                         animation: 'clawfi-spin 0.8s linear infinite',
                       }}
                     />
-                    <div style={{ fontSize: '14px' }}>ClawFi is analyzing...</div>
+                    <div style={{ fontSize: '14px' }}>ClawF is thinking...</div>
                   </div>
-                ) : aiCommentary ? (
-                  <>
-                    {/* AI Sentiment Banner */}
+                )}
+
+                {/* Chat Response */}
+                {chatResponse && !chatLoading && (
+                  <div>
+                    {/* Recommendation Badge */}
                     <div
                       style={{
                         padding: '16px',
-                        background: aiCommentary.sentiment === 'bullish' ? 'rgba(48, 209, 88, 0.15)' :
-                                    aiCommentary.sentiment === 'bearish' ? 'rgba(255, 69, 58, 0.15)' :
-                                    aiCommentary.sentiment === 'caution' ? 'rgba(255, 159, 10, 0.15)' :
+                        background: chatResponse.recommendation === 'buy' ? 'rgba(48, 209, 88, 0.15)' :
+                                    chatResponse.recommendation === 'avoid' ? 'rgba(255, 69, 58, 0.15)' :
+                                    chatResponse.recommendation === 'hold' ? 'rgba(255, 159, 10, 0.15)' :
                                     'rgba(10, 132, 255, 0.15)',
                         border: `1px solid ${
-                          aiCommentary.sentiment === 'bullish' ? 'rgba(48, 209, 88, 0.3)' :
-                          aiCommentary.sentiment === 'bearish' ? 'rgba(255, 69, 58, 0.3)' :
-                          aiCommentary.sentiment === 'caution' ? 'rgba(255, 159, 10, 0.3)' :
+                          chatResponse.recommendation === 'buy' ? 'rgba(48, 209, 88, 0.3)' :
+                          chatResponse.recommendation === 'avoid' ? 'rgba(255, 69, 58, 0.3)' :
+                          chatResponse.recommendation === 'hold' ? 'rgba(255, 159, 10, 0.3)' :
                           'rgba(10, 132, 255, 0.3)'
                         }`,
                         borderRadius: '14px',
                         marginBottom: '14px',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '10px' }}>
-                        <span style={{ fontSize: '24px' }}>
-                          {aiCommentary.sentiment === 'bullish' ? '🐂' :
-                           aiCommentary.sentiment === 'bearish' ? '🐻' :
-                           aiCommentary.sentiment === 'caution' ? '⚠️' : '🤖'}
-                        </span>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span style={{ fontSize: '20px' }}>
+                            {chatResponse.recommendation === 'buy' ? '✅' :
+                             chatResponse.recommendation === 'avoid' ? '🚫' :
+                             chatResponse.recommendation === 'hold' ? '⏸️' : '🔍'}
+                          </span>
+                          <span style={{
+                            fontSize: '13px',
+                            fontWeight: '700',
+                            color: chatResponse.recommendation === 'buy' ? '#30D158' :
+                                   chatResponse.recommendation === 'avoid' ? '#FF453A' :
+                                   chatResponse.recommendation === 'hold' ? '#FF9F0A' : '#0A84FF',
+                            textTransform: 'uppercase',
+                          }}>
+                            {chatResponse.recommendation === 'dyor' ? 'Do Your Research' : chatResponse.recommendation}
+                          </span>
+                        </div>
                         <span style={{
-                          fontSize: '14px',
-                          fontWeight: '700',
-                          color: aiCommentary.sentiment === 'bullish' ? '#30D158' :
-                                 aiCommentary.sentiment === 'bearish' ? '#FF453A' :
-                                 aiCommentary.sentiment === 'caution' ? '#FF9F0A' : '#0A84FF',
-                          textTransform: 'uppercase',
+                          fontSize: '10px',
+                          padding: '4px 8px',
+                          background: 'rgba(255,255,255,0.1)',
+                          borderRadius: '100px',
+                          color: 'rgba(255,255,255,0.6)',
                         }}>
-                          {aiCommentary.sentiment}
+                          {chatResponse.confidence} confidence
                         </span>
                       </div>
                       <p style={{
                         fontSize: '14px',
-                        color: 'rgba(255,255,255,0.9)',
-                        lineHeight: '1.5',
+                        color: 'rgba(255,255,255,0.95)',
+                        lineHeight: '1.6',
                         margin: 0,
                       }}>
-                        {aiCommentary.summary}
+                        {chatResponse.answer}
                       </p>
                     </div>
 
-                    {/* Risk Warning */}
-                    {aiCommentary.riskWarning && (
-                      <div
-                        style={{
-                          padding: '12px 14px',
-                          background: 'rgba(255, 69, 58, 0.12)',
-                          border: '1px solid rgba(255, 69, 58, 0.25)',
-                          borderRadius: '12px',
-                          marginBottom: '14px',
-                          display: 'flex',
-                          alignItems: 'flex-start',
-                          gap: '10px',
-                        }}
-                      >
-                        <span style={{ fontSize: '16px' }}>🚨</span>
-                        <p style={{
-                          fontSize: '13px',
-                          color: '#FF453A',
-                          margin: 0,
-                          lineHeight: '1.4',
-                        }}>
-                          {aiCommentary.riskWarning}
-                        </p>
-                      </div>
-                    )}
-
-                    {/* Key Points */}
-                    {aiCommentary.keyPoints.length > 0 && (
+                    {/* Reasoning */}
+                    {chatResponse.reasoning.length > 0 && (
                       <div style={{ marginBottom: '14px' }}>
                         <div style={{
                           fontSize: '11px',
@@ -1126,9 +1301,9 @@ function ClawFiOverlay() {
                           textTransform: 'uppercase',
                           letterSpacing: '0.04em',
                         }}>
-                          Key Observations
+                          Analysis Based On
                         </div>
-                        {aiCommentary.keyPoints.map((point, i) => (
+                        {chatResponse.reasoning.map((reason, i) => (
                           <div
                             key={i}
                             style={{
@@ -1137,8 +1312,8 @@ function ClawFiOverlay() {
                               border: '1px solid rgba(255, 255, 255, 0.08)',
                               borderRadius: '10px',
                               marginBottom: '6px',
-                              fontSize: '13px',
-                              color: 'rgba(255,255,255,0.8)',
+                              fontSize: '12px',
+                              color: 'rgba(255,255,255,0.75)',
                               display: 'flex',
                               alignItems: 'center',
                               gap: '8px',
@@ -1148,43 +1323,18 @@ function ClawFiOverlay() {
                               width: '6px',
                               height: '6px',
                               borderRadius: '50%',
-                              background: '#0A84FF',
+                              background: reason.toLowerCase().includes('critical') || reason.toLowerCase().includes('warning') ? '#FF453A' :
+                                         reason.toLowerCase().includes('good') || reason.toLowerCase().includes('locked') ? '#30D158' : '#0A84FF',
                               flexShrink: 0,
                             }} />
-                            {point}
+                            {reason}
                           </div>
                         ))}
                       </div>
                     )}
 
-                    {/* Action Hint */}
-                    {aiCommentary.actionHint && (
-                      <div
-                        style={{
-                          padding: '14px 16px',
-                          background: 'linear-gradient(135deg, rgba(10, 132, 255, 0.15), rgba(88, 86, 214, 0.15))',
-                          border: '1px solid rgba(10, 132, 255, 0.25)',
-                          borderRadius: '12px',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '10px',
-                        }}
-                      >
-                        <span style={{ fontSize: '18px' }}>💡</span>
-                        <p style={{
-                          fontSize: '13px',
-                          color: 'rgba(255,255,255,0.9)',
-                          margin: 0,
-                          fontWeight: '500',
-                        }}>
-                          {aiCommentary.actionHint}
-                        </p>
-                      </div>
-                    )}
-
                     {/* Disclaimer */}
                     <div style={{
-                      marginTop: '16px',
                       padding: '10px 12px',
                       background: 'rgba(0, 0, 0, 0.2)',
                       borderRadius: '8px',
@@ -1192,15 +1342,18 @@ function ClawFiOverlay() {
                       color: 'rgba(255,255,255,0.35)',
                       textAlign: 'center',
                     }}>
-                      AI analysis is for informational purposes only. Not financial advice. DYOR.
+                      ClawF provides analysis based on on-chain data. Not financial advice. Always DYOR.
                     </div>
-                  </>
-                ) : (
-                  <div style={{ padding: '40px', textAlign: 'center', color: 'rgba(255,255,255,0.5)' }}>
-                    <div style={{ marginBottom: '12px', fontSize: '32px', opacity: 0.6 }}>🤖</div>
-                    <div style={{ fontSize: '14px' }}>No analysis available</div>
-                    <div style={{ fontSize: '12px', color: 'rgba(255,255,255,0.35)', marginTop: '4px' }}>
-                      Waiting for token data...
+                  </div>
+                )}
+
+                {/* Initial State */}
+                {!chatResponse && !chatLoading && (
+                  <div style={{ padding: '20px', textAlign: 'center', color: 'rgba(255,255,255,0.5)' }}>
+                    <div style={{ marginBottom: '12px', fontSize: '40px' }}>🤖</div>
+                    <div style={{ fontSize: '15px', fontWeight: '600', marginBottom: '4px' }}>Ask ClawF</div>
+                    <div style={{ fontSize: '12px', color: 'rgba(255,255,255,0.4)' }}>
+                      Tap a quick question or type your own
                     </div>
                   </div>
                 )}
